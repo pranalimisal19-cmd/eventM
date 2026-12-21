@@ -282,7 +282,10 @@ def profile():
 
     return render_template("profile.html")
 
-
+@app.route("/about")
+def about():
+    return render_template("about.html")
+    
 init_db()
 
 if __name__ == "__main__":
