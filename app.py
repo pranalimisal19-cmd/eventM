@@ -1,7 +1,9 @@
+import math
 import os
 import secrets
 import sqlite3
 from contextlib import closing
+from datetime import date
 from functools import wraps
 
 from flask import Flask, abort, flash, g, redirect, render_template, request, session, url_for
@@ -9,9 +11,10 @@ from werkzeug.security import check_password_hash, generate_password_hash
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "db.sqlite")
-TEACHER_CODE = "KLE-TEACHER"  # keep in capitals
-SEMESTERS = range(1, 7)
-PASS_MARK = 40
+MANAGER_CODE = "EVENT-MANAGER"  # keep in capitals
+PER_PAGE = 5
+EVENT_TYPES = ["Wedding", "Birthday", "Conference", "Corporate", "Concert", "Other"]
+STATUSES = ["Pending", "Quoted", "Approved", "Rejected"]
 
 app = Flask(__name__)
 app.secret_key = os.urandom(24)
@@ -21,6 +24,7 @@ app.secret_key = os.urandom(24)
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 
@@ -42,63 +46,114 @@ def init_db():
     with closing(get_db()) as conn, conn:
         conn.executescript("""
             CREATE TABLE users (
-                id       INTEGER PRIMARY KEY AUTOINCREMENT,
-                role     TEXT NOT NULL CHECK (role IN ('student', 'teacher')),
-                name     TEXT NOT NULL,
-                email    TEXT NOT NULL UNIQUE,
-                phone    TEXT,
-                roll_no  TEXT UNIQUE,
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                role TEXT NOT NULL CHECK (role IN ('manager', 'guest')),
+                name TEXT NOT NULL,
+                email TEXT NOT NULL UNIQUE,
+                phone TEXT,
                 password TEXT NOT NULL
             );
-            CREATE TABLE marks (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                student_id INTEGER NOT NULL REFERENCES users(id),
-                semester   INTEGER NOT NULL,
-                subject    TEXT NOT NULL COLLATE NOCASE,
-                marks      INTEGER NOT NULL CHECK (marks BETWEEN 0 AND 100),
-                UNIQUE (student_id, semester, subject)
+            CREATE TABLE events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guest_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                type TEXT NOT NULL,
+                event_date TEXT NOT NULL,
+                venue TEXT NOT NULL,
+                attendees INTEGER NOT NULL,
+                description TEXT,
+                status TEXT NOT NULL DEFAULT 'Pending'
+            );
+            CREATE TABLE budgets (
+                event_id INTEGER PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
+                amount REAL NOT NULL,
+                note TEXT
+            );
+            CREATE TABLE costs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id INTEGER NOT NULL REFERENCES events(id) ON DELETE CASCADE,
+                item TEXT NOT NULL,
+                quantity INTEGER NOT NULL,
+                unit_price REAL NOT NULL
             );
         """)
 
 
 # ---------- Helpers ----------
-def grade(average, lowest):
-    """Fail if any subject is below the pass mark, else grade by average."""
-    if lowest < PASS_MARK:
-        return "F"
-    for minimum, letter in ((90, "O"), (80, "A+"), (70, "A"), (60, "B+"), (50, "B")):
-        if average >= minimum:
-            return letter
-    return "C"
-
-
-def summaries(student_id=None):
-    """Total, average and grade for each student in each semester."""
-    where, args = ("WHERE u.id = ?", (student_id,)) if student_id else ("", ())
-    rows = query(f"""
-        SELECT u.roll_no, u.name, m.semester, SUM(m.marks) AS total,
-               AVG(m.marks) AS average, MIN(m.marks) AS lowest, COUNT(*) AS subjects
-        FROM marks m JOIN users u ON u.id = m.student_id
-        {where}
-        GROUP BY u.id, m.semester
-        ORDER BY m.semester, u.roll_no
-    """, args)
-    return [dict(row, grade=grade(row["average"], row["lowest"])) for row in rows]
-
-
 def login_required(role=None):
     def decorator(view):
         @wraps(view)
         def wrapper(*args, **kwargs):
             if not g.user:
                 flash("Please log in first.", "warning")
-                page = "teacher_login" if role == "teacher" else "student_login"
-                return redirect(url_for(page))
+                return redirect(url_for("manager_login" if role == "manager" else "guest_login"))
             if role and g.user["role"] != role:
                 abort(403)
             return view(*args, **kwargs)
         return wrapper
     return decorator
+
+
+def events_source():
+    """Events this user may see. Guests see costs only after a quote is sent."""
+    manager = g.user["role"] == "manager"
+    visible = "1" if manager else "e.status != 'Pending'"
+    scope = "1" if manager else "e.guest_id = ?"
+    sql = f"""(
+        SELECT e.*, u.name AS guest, b.amount AS budget, b.note AS note,
+               CASE WHEN {visible} THEN
+                   (SELECT SUM(quantity * unit_price) FROM costs WHERE event_id = e.id)
+               END AS total
+        FROM events e
+        JOIN users u ON u.id = e.guest_id
+        LEFT JOIN budgets b ON b.event_id = e.id
+        WHERE {scope}
+    ) AS ev"""
+    return sql, [] if manager else [g.user["id"]]
+
+
+def get_event(event_id):
+    source, args = events_source()
+    rows = query(f"SELECT * FROM {source} WHERE id = ?", args + [event_id])
+    if not rows:
+        abort(404)
+    return rows[0]
+
+
+def filtered_events(extra="1"):
+    """Search, filter and paginate events."""
+    source, args = events_source()
+    q = request.args.get("q", "").strip()
+    status = request.args.get("status", "")
+    kind = request.args.get("type", "")
+    where = [extra]
+
+    if q:
+        where.append("(title LIKE ? OR venue LIKE ? OR guest LIKE ?)")
+        args += [f"%{q}%"] * 3
+    if status in STATUSES:
+        where.append("status = ?")
+        args.append(status)
+    if kind in EVENT_TYPES:
+        where.append("type = ?")
+        args.append(kind)
+
+    base = f"FROM {source} WHERE {' AND '.join(where)}"
+    count = query(f"SELECT COUNT(*) {base}", args)[0][0]
+    pages = max(1, math.ceil(count / PER_PAGE))
+    page = min(max(request.args.get("page", 1, type=int), 1), pages)
+    rows = query(f"SELECT * {base} ORDER BY event_date, id LIMIT ? OFFSET ?",
+                 args + [PER_PAGE, (page - 1) * PER_PAGE])
+    return {"events": rows, "page": page, "pages": pages,
+            "q": q, "status": status, "kind": kind}
+
+
+def positive_number(value, cast=float):
+    try:
+        number = cast(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 @app.before_request
@@ -118,13 +173,25 @@ def load_user_and_check_csrf():
 def inject_globals():
     if "csrf_token" not in session:
         session["csrf_token"] = secrets.token_hex(16)
-    return {"csrf_token": session["csrf_token"], "user": g.user}
+    return {"csrf_token": session["csrf_token"], "user": g.user,
+            "EVENT_TYPES": EVENT_TYPES, "STATUSES": STATUSES,
+            "today": date.today().isoformat()}
 
 
-# ---------- Routes ----------
+@app.template_filter("money")
+def money(value):
+    return "—" if value is None else f"₹{value:,.2f}"
+
+
+# ---------- Public pages and accounts ----------
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/about")
+def about():
+    return render_template("about.html")
 
 
 @app.route("/register", methods=["GET", "POST"])
@@ -134,31 +201,25 @@ def register():
         role = f.get("role")
         name = f.get("name", "").strip()
         email = f.get("email", "").strip().lower()
-        roll_no = f.get("roll_no", "").strip().upper() or None
-        teacher_code = f.get("teacher_code", "").strip().upper()
         password = f.get("password", "")
 
-        if role not in ("student", "teacher") or not name or "@" not in email:
+        if role not in ("manager", "guest") or not name or "@" not in email:
             flash("Fill in role, name and a valid email.", "danger")
-        elif role == "student" and not roll_no:
-            flash("Students must enter a roll number.", "danger")
-        elif role == "teacher" and teacher_code != TEACHER_CODE:
-            flash("Invalid teacher code.", "danger")
+        elif role == "manager" and f.get("manager_code", "").strip().upper() != MANAGER_CODE:
+            flash("Invalid manager code.", "danger")
         elif len(password) < 8:
             flash("Password must be at least 8 characters.", "danger")
         else:
             try:
-                execute(
-                    "INSERT INTO users (role, name, email, roll_no, password) VALUES (?, ?, ?, ?, ?)",
-                    (role, name, email, roll_no if role == "student" else None,
-                     generate_password_hash(password)),
-                )
+                execute("INSERT INTO users (role, name, email, phone, password) VALUES (?, ?, ?, ?, ?)",
+                        (role, name, email, f.get("phone", "").strip(),
+                         generate_password_hash(password)))
                 flash("Registration successful. Please log in.", "success")
                 return redirect(url_for(f"{role}_login"))
             except sqlite3.IntegrityError:
-                flash("Email or roll number is already registered.", "danger")
+                flash("Email is already registered.", "danger")
 
-    return render_template("student_teacher_register.html")
+    return render_template("manager_guest_registration.html")
 
 
 def handle_login(role):
@@ -174,87 +235,21 @@ def handle_login(role):
     return render_template(f"{role}_login.html")
 
 
-@app.route("/student/login", methods=["GET", "POST"])
-def student_login():
-    return handle_login("student")
+@app.route("/manager/login", methods=["GET", "POST"])
+def manager_login():
+    return handle_login("manager")
 
 
-@app.route("/teacher/login", methods=["GET", "POST"])
-def teacher_login():
-    return handle_login("teacher")
+@app.route("/guest/login", methods=["GET", "POST"])
+def guest_login():
+    return handle_login("guest")
 
 
-@app.route("/marks/add", methods=["GET", "POST"])
-@login_required("teacher")
-def add_marks():
-    students = query("SELECT id, name, roll_no FROM users WHERE role = 'student' ORDER BY roll_no")
-
-    if request.method == "POST":
-        try:
-            student_id = int(request.form["student_id"])
-            semester = int(request.form["semester"])
-            score = int(request.form["marks"])
-        except (KeyError, ValueError):
-            abort(400)
-        subject = request.form.get("subject", "").strip()
-
-        if (student_id not in [s["id"] for s in students] or semester not in SEMESTERS
-                or not subject or not 0 <= score <= 100):
-            flash("Check the student, semester, subject and marks (0 to 100).", "danger")
-        else:
-            execute("""
-                INSERT INTO marks (student_id, semester, subject, marks) VALUES (?, ?, ?, ?)
-                ON CONFLICT (student_id, semester, subject) DO UPDATE SET marks = excluded.marks
-            """, (student_id, semester, subject, score))
-            flash("Marks saved.", "success")
-            return redirect(url_for("add_marks"))
-
-    return render_template("add_marks.html", students=students, semesters=SEMESTERS)
-
-
-@app.route("/marks")
-@login_required()
-def view_marks():
-    student_id = g.user["id"] if g.user["role"] == "student" else None
-    where, args = ("WHERE u.id = ?", (student_id,)) if student_id else ("", ())
-    rows = query(f"""
-        SELECT u.roll_no, u.name, m.semester, m.subject, m.marks
-        FROM marks m JOIN users u ON u.id = m.student_id
-        {where}
-        ORDER BY m.semester, u.roll_no, m.subject
-    """, args)
-    return render_template("view_marks.html", rows=rows, summaries=summaries(student_id))
-
-
-@app.route("/dashboard")
-@login_required()
-def dashboard():
-    subjects = query("""
-        SELECT semester, subject, ROUND(AVG(marks), 2) AS average
-        FROM marks GROUP BY semester, subject ORDER BY semester, subject
-    """)
-    grades = {letter: 0 for letter in ("O", "A+", "A", "B+", "B", "C", "F")}
-    for item in summaries():
-        grades[item["grade"]] += 1
-
-    mine = []
-    if g.user["role"] == "student":
-        mine = query("""
-            SELECT m.semester, m.subject, m.marks,
-                   (SELECT ROUND(AVG(x.marks), 2) FROM marks x
-                    WHERE x.semester = m.semester AND x.subject = m.subject) AS average
-            FROM marks m WHERE m.student_id = ? ORDER BY m.semester, m.subject
-        """, (g.user["id"],))
-
-    return render_template(
-        "dashboard.html",
-        subject_labels=[f"Sem {r['semester']}: {r['subject']}" for r in subjects],
-        subject_averages=[r["average"] for r in subjects],
-        grades=grades,
-        my_labels=[f"Sem {r['semester']}: {r['subject']}" for r in mine],
-        my_marks=[r["marks"] for r in mine],
-        my_class_averages=[r["average"] for r in mine],
-    )
+@app.route("/logout", methods=["POST"])
+def logout():
+    session.clear()
+    flash("You have been logged out.", "info")
+    return redirect(url_for("index"))
 
 
 @app.route("/profile", methods=["GET", "POST"])
@@ -273,7 +268,7 @@ def profile():
         else:
             hashed = generate_password_hash(password) if password else g.user["password"]
             try:
-                execute("UPDATE users SET name = ?, email = ?, phone = ?, password = ? WHERE id = ?",
+                execute("UPDATE users SET name=?, email=?, phone=?, password=? WHERE id=?",
                         (name, email, phone, hashed, g.user["id"]))
                 flash("Profile updated.", "success")
                 return redirect(url_for("profile"))
@@ -282,10 +277,260 @@ def profile():
 
     return render_template("profile.html")
 
-@app.route("/about")
-def about():
-    return render_template("about.html")
-    
+
+# ---------- Events (guest) ----------
+def save_event(event=None):
+    if request.method == "POST":
+        f = request.form
+        title = f.get("title", "").strip()
+        venue = f.get("venue", "").strip()
+        kind = f.get("type")
+        attendees = positive_number(f.get("attendees"), int)
+        try:
+            event_date = date.fromisoformat(f.get("event_date", ""))
+        except ValueError:
+            event_date = None
+
+        if not title or not venue or kind not in EVENT_TYPES or not attendees:
+            flash("Fill in all required fields correctly.", "danger")
+        elif not event_date or event_date < date.today():
+            flash("Event date cannot be in the past.", "danger")
+        else:
+            values = (title, kind, event_date.isoformat(), venue, attendees,
+                      f.get("description", "").strip())
+            if event:
+                # Any change needs a new quote and a new approval
+                execute("""UPDATE events SET title=?, type=?, event_date=?, venue=?,
+                           attendees=?, description=?, status='Pending' WHERE id=?""",
+                        values + (event["id"],))
+            else:
+                execute("""INSERT INTO events (title, type, event_date, venue, attendees,
+                           description, guest_id) VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                        values + (g.user["id"],))
+            flash("Event saved.", "success")
+            return redirect(url_for("view_events"))
+
+    form = request.form if request.method == "POST" else dict(event or {})
+    return render_template("add_event.html", form=form, editing=event is not None)
+
+
+@app.route("/events/add", methods=["GET", "POST"])
+@login_required("guest")
+def add_event():
+    return save_event()
+
+
+@app.route("/events/<int:event_id>/edit", methods=["GET", "POST"])
+@login_required("guest")
+def edit_event(event_id):
+    return save_event(get_event(event_id))
+
+
+@app.route("/events/<int:event_id>/delete", methods=["POST"])
+@login_required("guest")
+def delete_event(event_id):
+    get_event(event_id)  # ownership check
+    execute("DELETE FROM events WHERE id = ?", (event_id,))
+    flash("Event deleted.", "info")
+    return redirect(url_for("view_events"))
+
+
+@app.route("/events/<int:event_id>/decision", methods=["POST"])
+@login_required("guest")
+def decide(event_id):
+    event = get_event(event_id)
+    decision = request.form.get("decision")
+    seen_total = request.form.get("total", type=float)
+
+    if (event["status"] != "Quoted" or decision not in ("Approved", "Rejected")
+            or seen_total != event["total"]):
+        flash("The quote has changed. Please review it again.", "warning")
+    else:
+        execute("UPDATE events SET status = ? WHERE id = ?", (decision, event_id))
+        flash(f"Event {decision.lower()}.", "success")
+    return redirect(url_for("view_events"))
+
+
+@app.route("/events")
+@login_required()
+def view_events():
+    data = filtered_events()
+    breakdown = {}
+    for event in data["events"]:
+        if event["total"] is not None:
+            breakdown[event["id"]] = query("SELECT * FROM costs WHERE event_id = ?", (event["id"],))
+    return render_template("view_event.html", breakdown=breakdown, **data)
+
+
+# ---------- Budgets ----------
+@app.route("/budgets/add", methods=["GET", "POST"])
+@login_required("guest")
+def add_budget():
+    events = query("""SELECT e.id, e.title, b.amount, b.note FROM events e
+                      LEFT JOIN budgets b ON b.event_id = e.id
+                      WHERE e.guest_id = ? ORDER BY e.title""", (g.user["id"],))
+    selected = request.values.get("event_id", type=int)
+
+    if request.method == "POST":
+        amount = positive_number(request.form.get("amount"))
+        if selected not in [e["id"] for e in events] or not amount:
+            flash("Choose an event and enter a budget above zero.", "danger")
+        else:
+            execute("""INSERT INTO budgets (event_id, amount, note) VALUES (?, ?, ?)
+                       ON CONFLICT (event_id) DO UPDATE SET
+                       amount = excluded.amount, note = excluded.note""",
+                    (selected, amount, request.form.get("note", "").strip()))
+            flash("Budget saved.", "success")
+            return redirect(url_for("view_budgets"))
+
+    current = next((e for e in events if e["id"] == selected), None)
+    return render_template("add_budget.html", events=events, selected=selected, current=current)
+
+
+@app.route("/budgets/<int:event_id>/delete", methods=["POST"])
+@login_required("guest")
+def delete_budget(event_id):
+    get_event(event_id)
+    execute("DELETE FROM budgets WHERE event_id = ?", (event_id,))
+    flash("Budget deleted.", "info")
+    return redirect(url_for("view_budgets"))
+
+
+@app.route("/budgets")
+@login_required()
+def view_budgets():
+    fit = request.args.get("fit", "")
+    extra = {"within": "budget IS NOT NULL AND total <= budget",
+             "over": "total > budget"}.get(fit, "budget IS NOT NULL")
+    return render_template("view_budgets.html", fit=fit, **filtered_events(extra))
+
+
+# ---------- Cost management (manager) ----------
+@app.route("/costs")
+@login_required("manager")
+def cost_management():
+    return render_template("cost_management.html", event=None, **filtered_events())
+
+
+@app.route("/costs/<int:event_id>", methods=["GET", "POST"])
+@login_required("manager")
+def event_costs(event_id):
+    event = get_event(event_id)
+    edit_id = request.args.get("edit", type=int)
+    found = query("SELECT * FROM costs WHERE id = ? AND event_id = ?", (edit_id, event_id))
+    editing = found[0] if found else None
+
+    if request.method == "POST":
+        item = request.form.get("item", "").strip()
+        quantity = positive_number(request.form.get("quantity"), int)
+        price = positive_number(request.form.get("unit_price"))
+
+        if event["status"] == "Approved":
+            flash("This event is approved, so its costs are locked.", "warning")
+        elif not item or not quantity or not price:
+            flash("Enter an item, a quantity and a price above zero.", "danger")
+        else:
+            if editing:
+                execute("UPDATE costs SET item=?, quantity=?, unit_price=? WHERE id=?",
+                        (item, quantity, price, editing["id"]))
+            else:
+                execute("INSERT INTO costs (event_id, item, quantity, unit_price) VALUES (?, ?, ?, ?)",
+                        (event_id, item, quantity, price))
+            execute("UPDATE events SET status = 'Pending' WHERE id = ?", (event_id,))
+            flash("Cost saved. Send the quote when it is final.", "success")
+        return redirect(url_for("event_costs", event_id=event_id))
+
+    costs = query("SELECT * FROM costs WHERE event_id = ?", (event_id,))
+    return render_template("cost_management.html", event=event, costs=costs, editing=editing)
+
+
+@app.route("/costs/<int:event_id>/<int:cost_id>/delete", methods=["POST"])
+@login_required("manager")
+def delete_cost(event_id, cost_id):
+    if get_event(event_id)["status"] == "Approved":
+        flash("This event is approved, so its costs are locked.", "warning")
+    else:
+        execute("DELETE FROM costs WHERE id = ? AND event_id = ?", (cost_id, event_id))
+        execute("UPDATE events SET status = 'Pending' WHERE id = ?", (event_id,))
+        flash("Cost deleted.", "info")
+    return redirect(url_for("event_costs", event_id=event_id))
+
+
+@app.route("/costs/<int:event_id>/send", methods=["POST"])
+@login_required("manager")
+def send_quote(event_id):
+    event = get_event(event_id)
+    if event["status"] == "Approved" or event["total"] is None:
+        flash("Add costs to an unapproved event before sending a quote.", "warning")
+    else:
+        execute("UPDATE events SET status = 'Quoted' WHERE id = ?", (event_id,))
+        flash("Final quote sent to the guest.", "success")
+    return redirect(url_for("event_costs", event_id=event_id))
+
+
+# ---------- Chatbot (select a question) ----------
+QUESTIONS = {
+    "all": ("List all events",
+            "SELECT title, event_date, venue, status FROM {src}"),
+    "upcoming": ("Show upcoming events",
+                 "SELECT title, event_date, venue FROM {src} WHERE event_date >= date('now','localtime') ORDER BY event_date"),
+    "awaiting": ("Which quotes await approval?",
+                 "SELECT title, guest, total FROM {src} WHERE status = 'Quoted'"),
+    "approved": ("Which events are approved?",
+                 "SELECT title, event_date, total FROM {src} WHERE status = 'Approved'"),
+    "over": ("Which events are over budget?",
+             "SELECT title, budget, total, total - budget AS excess FROM {src} WHERE total > budget"),
+    "value": ("What is the total approved value?",
+              "SELECT COUNT(*) AS events, COALESCE(SUM(total), 0) AS total_value FROM {src} WHERE status = 'Approved'"),
+    "status": ("How many events are in each status?",
+               "SELECT status, COUNT(*) AS events FROM {src} GROUP BY status"),
+}
+
+
+@app.route("/chatbot")
+@login_required()
+def chatbot():
+    key = request.args.get("question", "")
+    columns, rows, asked = [], [], None
+    if key in QUESTIONS:
+        asked, sql = QUESTIONS[key]
+        source, args = events_source()
+        rows = query(sql.format(src=source), args)
+        if rows:
+            columns = rows[0].keys()
+    return render_template("chatbot.html", questions=QUESTIONS, key=key,
+                           asked=asked, columns=columns, rows=rows)
+
+
+# ---------- Dashboard ----------
+@app.route("/dashboard")
+@login_required()
+def dashboard():
+    source, args = events_source()
+
+    def chart(sql):
+        rows = query(sql.format(src=source), args)
+        return {"labels": [r[0] for r in rows], "values": [r[1] for r in rows]}
+
+    stats = query(f"""SELECT COUNT(*) AS events,
+                      COALESCE(SUM(status = 'Quoted'), 0) AS quoted,
+                      COALESCE(SUM(status = 'Approved'), 0) AS approved,
+                      SUM(CASE WHEN status = 'Approved' THEN total END) AS value
+                      FROM {source}""", args)[0]
+    money_rows = query(f"""SELECT title, COALESCE(budget, 0) AS budget,
+                           COALESCE(total, 0) AS total FROM {source}
+                           ORDER BY id DESC LIMIT 10""", args)
+    charts = {
+        "status": chart("SELECT status, COUNT(*) FROM {src} GROUP BY status"),
+        "type": chart("SELECT type, COUNT(*) FROM {src} GROUP BY type"),
+        "month": chart("SELECT substr(event_date, 1, 7) AS m, COUNT(*) FROM {src} GROUP BY m ORDER BY m"),
+        "money": {"labels": [r["title"] for r in money_rows],
+                  "budget": [r["budget"] for r in money_rows],
+                  "total": [r["total"] for r in money_rows]},
+    }
+    return render_template("dashboard.html", stats=stats, charts=charts)
+
+
 init_db()
 
 if __name__ == "__main__":
